@@ -1,3 +1,7 @@
+pub mod context;
+pub mod cost;
+pub mod policy;
+
 use crate::cli::AppConfig;
 use crate::models::{AnthropicRequest, RouteDecision, RouteType, SystemPrompt};
 use anyhow::Result;
@@ -230,7 +234,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{RouterConfig, ServerConfig};
+    use crate::cli::{PolicyConfig, RouterConfig, ServerConfig};
     use crate::models::{Message, MessageContent, ThinkingConfig};
 
     fn create_test_config() -> AppConfig {
@@ -246,6 +250,7 @@ mod tests {
             },
             providers: vec![],
             models: vec![],
+            policy: PolicyConfig::default(),
         }
     }
 

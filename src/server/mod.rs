@@ -4,6 +4,7 @@ mod oauth_handlers;
 use crate::cli::AppConfig;
 use crate::models::AnthropicRequest;
 use crate::router::Router;
+use crate::router::policy::{ConfigDrivenPolicy, RoutingPolicy};
 use crate::providers::ProviderRegistry;
 use crate::auth::TokenStore;
 use axum::{
@@ -28,6 +29,7 @@ pub struct AppState {
     pub provider_registry: Arc<ProviderRegistry>,
     pub token_store: TokenStore,
     pub config_path: std::path::PathBuf,
+    pub policy_engine: Option<Arc<dyn RoutingPolicy>>,
 }
 
 /// Start the HTTP server
@@ -54,12 +56,29 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         provider_registry.list_models().len()
     );
 
+    // Initialize policy engine if enabled
+    let policy_engine: Option<Arc<dyn RoutingPolicy>> = if config.policy.enabled {
+        let policy = ConfigDrivenPolicy::new(
+            config.policy.cost.clone(),
+            config.policy.complexity.clone(),
+            config.policy.risk.clone(),
+            config.policy.capability.clone(),
+            config.policy.providers.clone(),
+        );
+        info!("🎯 Policy engine enabled with {} provider configs", config.policy.providers.len());
+        Some(Arc::new(policy))
+    } else {
+        info!("📍 Policy engine disabled, using legacy routing");
+        None
+    };
+
     let state = Arc::new(AppState {
         config: config.clone(),
         router,
         provider_registry,
         token_store,
         config_path,
+        policy_engine,
     });
 
     // Build router
@@ -630,23 +649,71 @@ async fn handle_messages(
         .map_err(|e| AppError::RoutingError(e.to_string()))?;
 
     info!(
-        "🎯 Routed to: {} ({})",
+        "🎯 Routed to: {} (route_type: {:?})",
         decision.model_name, decision.route_type
     );
+
+    // 2b. Apply policy engine if enabled
+    let policy_decision = if let Some(ref policy) = state.policy_engine {
+        use crate::router::context::RequestContext;
+
+        // Build request context for policy evaluation
+        let mut ctx = RequestContext::from_request(request_for_routing.clone());
+
+        // Extract budget override from X-Max-Cost header
+        if let Some(budget_header) = headers.get("x-max-cost") {
+            if let Ok(budget_str) = budget_header.to_str() {
+                if let Ok(budget) = budget_str.parse::<f64>() {
+                    ctx.budget_override = Some(budget);
+                }
+            }
+        }
+
+        // Get policy routing decision
+        match policy.choose_route(&ctx) {
+            Ok(decision) => {
+                info!(
+                    "🎯 Policy: {} → {}:{} (cost: ${:.4}, rationale: {})",
+                    decision.model.clone(),
+                    decision.provider,
+                    decision.model,
+                    decision.estimated_cost,
+                    decision.rationale
+                );
+                Some(decision)
+            }
+            Err(e) => {
+                tracing::warn!("⚠️  Policy routing failed: {}, falling back to legacy routing", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 3. Try model mappings with fallback (1:N mapping)
     if let Some(model_config) = state.config.models.iter().find(|m| m.name == decision.model_name) {
         info!("📋 Found {} provider mappings for model: {}", model_config.mappings.len(), decision.model_name);
 
-        // Check for X-Provider header to override priority
-        let forced_provider = headers
-            .get("x-provider")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())  // Ignore empty strings
-            .map(|s| s.to_string());
+        // Check for provider override (priority: policy > X-Provider header > priority order)
+        let forced_provider = if let Some(ref policy_dec) = policy_decision {
+            // Policy engine selected a specific provider
+            Some(policy_dec.provider.clone())
+        } else {
+            // Check X-Provider header
+            headers
+                .get("x-provider")
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        };
 
         if let Some(ref provider_name) = forced_provider {
-            info!("🎯 Using forced provider from X-Provider header: {}", provider_name);
+            if policy_decision.is_some() {
+                info!("🎯 Using provider from policy engine: {}", provider_name);
+            } else {
+                info!("🎯 Using forced provider from X-Provider header: {}", provider_name);
+            }
         }
 
         // Sort mappings by priority (or filter by forced provider)
@@ -731,6 +798,22 @@ async fn handle_messages(
                             // Restore original model name in response
                             response.model = original_model;
                             info!("✅ Request succeeded with provider: {}, response model: {}", mapping.provider, response.model);
+
+                            // Record usage for policy engine if enabled
+                            if let Some(ref policy) = state.policy_engine {
+                                let usage = &response.usage;
+                                let total_tokens = usage.input_tokens + usage.output_tokens;
+                                policy.record_usage(&mapping.provider, &mapping.actual_model, total_tokens as u64);
+                                tracing::debug!(
+                                    "📊 Recorded usage: {}:{} - {} tokens (in: {}, out: {})",
+                                    mapping.provider,
+                                    mapping.actual_model,
+                                    total_tokens,
+                                    usage.input_tokens,
+                                    usage.output_tokens
+                                );
+                            }
+
                             return Ok(Json(response).into_response());
                         }
                         Err(e) => {

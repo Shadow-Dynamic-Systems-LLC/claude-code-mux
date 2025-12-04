@@ -1,0 +1,188 @@
+# Policy Engine Example Configuration
+# Add this to your config.toml to enable intelligent cost/complexity/risk-aware routing
+
+[policy]
+# Enable policy-based routing (set to false to use legacy routing only)
+enabled = true
+
+[policy.cost]
+# Maximum cost per request in USD (requests exceeding this will use cheaper models)
+max_cost_per_request = 0.50
+# Default budget for requests without budget override
+default_budget = 0.10
+# Weight of cost in routing decision (0.0 - 1.0)
+cost_weight = 0.4
+
+[policy.complexity]
+# Weight of complexity matching in routing decision (0.0 - 1.0)
+complexity_weight = 0.4
+
+# Models suitable for simple tasks (short prompts, no tools, single file)
+simple_models = ["glm-4.5-air", "gpt-4o-mini"]
+
+# Models suitable for moderate tasks (medium length, some code, basic tools)
+moderate_models = ["glm-4.6", "claude-3.5-sonnet"]
+
+# Models suitable for complex tasks (long context, multi-file, planning)
+complex_models = ["kimi-for-coding", "claude-opus-4"]
+
+[policy.risk]
+# Weight of risk compatibility in routing decision (0.0 - 1.0)
+risk_weight = 0.2
+
+# Providers allowed for high-risk tasks (shell commands, sensitive paths)
+# Only providers with Full trust level will be used for high-risk tasks
+high_risk_allowed = ["anthropic", "openai"]
+
+# Providers allowed for medium-risk tasks (tools enabled, limited write access)
+# Providers with Restricted or Full trust level will be used
+medium_risk_allowed = ["anthropic", "openai", "zai coding plan"]
+
+# Provider cost metadata
+# Each provider/model pair needs cost and limit information for policy decisions
+
+# Z.ai Coding Plan - GLM-4.6 (Subscription)
+[[policy.providers]]
+provider = "zai coding plan"
+model = "glm-4.6"
+cost_per_1m_input = 0.03
+cost_per_1m_output = 0.06
+pricing_model = { type = "Subscription", monthly_price = 3.0 }
+reset_period = "FiveHour"
+hard_cap_tokens = 5000000  # Conservative estimate from ~5000 prompts per 5h window
+max_context_tokens = 128000
+latency_class = "Fast"
+trust_level = "Restricted"
+
+# Z.ai Coding Plan - GLM-4.5-Air (Subscription, cheaper tier)
+[[policy.providers]]
+provider = "zai coding plan"
+model = "glm-4.5-air"
+cost_per_1m_input = 0.01
+cost_per_1m_output = 0.02
+pricing_model = { type = "Subscription", monthly_price = 3.0 }
+reset_period = "FiveHour"
+hard_cap_tokens = 10000000  # Higher quota for air model
+max_context_tokens = 64000
+latency_class = "Fast"
+trust_level = "Restricted"
+
+# OpenRouter - GLM-4.6 (Pay-as-you-go)
+[[policy.providers]]
+provider = "openrouter"
+model = "z-ai/glm-4.6"
+cost_per_1m_input = 0.03
+cost_per_1m_output = 0.06
+pricing_model = { type = "PayAsYouGo" }
+reset_period = "Daily"
+max_context_tokens = 128000
+tpm_limit = 100000  # Tokens per minute
+latency_class = "Medium"
+trust_level = "Restricted"
+
+# Anthropic Claude Max - Claude 3.5 Sonnet (Subscription)
+[[policy.providers]]
+provider = "anthropic"
+model = "claude-3.5-sonnet"
+cost_per_1m_input = 3.00
+cost_per_1m_output = 15.00
+pricing_model = { type = "Subscription", monthly_price = 20.0 }
+reset_period = "FiveHour"
+hard_cap_tokens = 10000000  # Estimated from 5x multiplier (100 prompts per 5h window)
+max_context_tokens = 200000
+latency_class = "Medium"
+trust_level = "Full"
+
+# Anthropic Claude Max - Claude 3 Opus (Subscription)
+[[policy.providers]]
+provider = "anthropic"
+model = "claude-opus-4"
+cost_per_1m_input = 15.00
+cost_per_1m_output = 75.00
+pricing_model = { type = "Subscription", monthly_price = 20.0 }
+reset_period = "FiveHour"
+hard_cap_tokens = 10000000
+max_context_tokens = 200000
+latency_class = "Slow"
+trust_level = "Full"
+
+# Gemini Pro Subscription
+[[policy.providers]]
+provider = "gemini"
+model = "gemini-3-pro"
+cost_per_1m_input = 0.50
+cost_per_1m_output = 1.50
+pricing_model = { type = "Subscription", monthly_price = 20.0 }
+reset_period = "Daily"
+hard_cap_tokens = 10000000  # ~100 prompts per day estimate
+max_context_tokens = 1000000
+rpm_limit = 60
+latency_class = "Medium"
+trust_level = "Full"
+
+# OpenAI GPT Pro UI (Synthetic quota)
+[[policy.providers]]
+provider = "openai-pro-ui"
+model = "gpt-4.5-turbo"
+cost_per_1m_input = 0.50
+cost_per_1m_output = 1.50
+pricing_model = { type = "Subscription", monthly_price = 200.0 }
+reset_period = "Daily"
+hard_cap_tokens = 100000000  # Generous daily estimate for "unlimited"
+max_context_tokens = 128000
+latency_class = "Medium"
+trust_level = "Full"
+
+# OpenAI API (Pay-as-you-go)
+[[policy.providers]]
+provider = "openai"
+model = "gpt-4.5-turbo"
+cost_per_1m_input = 5.00
+cost_per_1m_output = 15.00
+pricing_model = { type = "PayAsYouGo" }
+reset_period = "Daily"
+max_context_tokens = 128000
+tpm_limit = 2000000
+rpm_limit = 500
+latency_class = "Medium"
+trust_level = "Full"
+
+# Venice GLM-4.6 "$2/day no thinking" (Subscription)
+[[policy.providers]]
+provider = "venice"
+model = "glm-4.6-no-thinking"
+cost_per_1m_input = 0.02
+cost_per_1m_output = 0.04
+pricing_model = { type = "Subscription", monthly_price = 60.0 }
+reset_period = "Daily"
+hard_cap_tokens = 50000000  # Daily estimate
+max_context_tokens = 128000
+latency_class = "Medium"
+trust_level = "NonSensitiveOnly"
+requires_thinking = false  # Cannot use thinking mode
+
+# Cerebras Code Pro - GLM-4.6 (Subscription)
+[[policy.providers]]
+provider = "cerebras"
+model = "glm-4.6"
+cost_per_1m_input = 0.05
+cost_per_1m_output = 0.10
+pricing_model = { type = "Subscription", monthly_price = 30.0 }
+reset_period = "Daily"
+hard_cap_tokens = 100000000  # Daily token limit
+max_context_tokens = 128000
+tpm_limit = 1000000
+latency_class = "Fast"
+trust_level = "Restricted"
+
+# Kimi Moonshot - Kimi for Coding (Long context specialist)
+[[policy.providers]]
+provider = "kimi-coding"
+model = "kimi-for-coding"
+cost_per_1m_input = 2.00
+cost_per_1m_output = 8.00
+pricing_model = { type = "PayAsYouGo" }
+reset_period = "Daily"
+max_context_tokens = 1000000  # 1M context!
+latency_class = "Medium"
+trust_level = "Restricted"

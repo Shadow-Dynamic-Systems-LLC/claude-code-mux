@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use anyhow::{Context, Result};
 use crate::providers::ProviderConfig;
+use crate::router::cost::ProviderCostConfig;
+use crate::router::policy::{CostPolicyConfig, ComplexityPolicyConfig, RiskPolicyConfig, CapabilityPolicyConfig};
 
 /// Application configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -13,6 +15,8 @@ pub struct AppConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub models: Vec<ModelConfig>,
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 /// Server configuration
@@ -112,6 +116,60 @@ pub struct ModelMapping {
     pub provider: String,
     /// Actual model name to use with the provider
     pub actual_model: String,
+}
+
+/// Policy engine configuration
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PolicyConfig {
+    /// Enable policy-based routing (false = use legacy router only)
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Cost policy configuration
+    #[serde(default)]
+    pub cost: CostPolicyConfig,
+
+    /// Complexity policy configuration
+    #[serde(default)]
+    pub complexity: ComplexityPolicyConfig,
+
+    /// Risk policy configuration
+    #[serde(default)]
+    pub risk: RiskPolicyConfig,
+
+    /// Capability policy configuration
+    #[serde(default)]
+    pub capability: CapabilityPolicyConfig,
+
+    /// Provider cost metadata for policy decisions
+    #[serde(default)]
+    pub providers: Vec<ProviderCostConfig>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cost: CostPolicyConfig {
+                max_cost_per_request: 1.0,
+                default_budget: 0.1,
+                cost_weight: 0.4,
+            },
+            complexity: ComplexityPolicyConfig {
+                complexity_weight: 0.4,
+                simple_models: vec![],
+                moderate_models: vec![],
+                complex_models: vec![],
+            },
+            risk: RiskPolicyConfig {
+                risk_weight: 0.2,
+                high_risk_allowed: vec![],
+                medium_risk_allowed: vec![],
+            },
+            capability: CapabilityPolicyConfig::default(),
+            providers: vec![],
+        }
+    }
 }
 
 impl ModelConfig {}
