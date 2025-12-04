@@ -6,6 +6,7 @@ mod cli;
 mod logging;
 mod models;
 mod pid;
+mod pricing;
 mod providers;
 mod router;
 mod server;

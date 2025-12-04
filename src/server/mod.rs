@@ -4,6 +4,7 @@ mod oauth_handlers;
 use crate::cli::AppConfig;
 use crate::logging::MLLogger;
 use crate::models::AnthropicRequest;
+use crate::pricing::PricingCache;
 use crate::router::Router;
 use crate::router::policy::{ConfigDrivenPolicy, RoutingPolicy};
 use crate::providers::ProviderRegistry;
@@ -57,6 +58,18 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         provider_registry.list_providers().len(),
         provider_registry.list_models().len()
     );
+
+    // Fetch OpenRouter pricing (cached, auto-refreshes if > 24h old)
+    let pricing_cache = PricingCache::new();
+    match pricing_cache.get_pricing().await {
+        Ok(models) => {
+            info!("💰 Loaded pricing for {} OpenRouter models", models.len());
+        }
+        Err(e) => {
+            tracing::warn!("⚠️  Failed to load OpenRouter pricing: {}", e);
+            tracing::warn!("   Continuing without pricing data...");
+        }
+    }
 
     // Initialize ML logger
     let ml_log_dir = std::path::PathBuf::from(&config.logging.ml_log_dir);

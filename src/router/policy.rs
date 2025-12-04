@@ -491,6 +491,9 @@ impl RoutingPolicy for ConfigDrivenPolicy {
                                     blocks.iter().map(|block| match block {
                                         crate::models::ContentBlock::Text { text } => text.len(),
                                         crate::models::ContentBlock::Image { .. } => 100, // Estimate
+                                        crate::models::ContentBlock::ToolUse { .. } => 50, // Estimate
+                                        crate::models::ContentBlock::ToolResult { .. } => 50, // Estimate
+                                        crate::models::ContentBlock::Thinking { .. } => 200, // Estimate
                                     }).sum()
                                 }
                             })
