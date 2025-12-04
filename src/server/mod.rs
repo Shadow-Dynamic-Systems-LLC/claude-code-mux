@@ -2,6 +2,7 @@ mod openai_compat;
 mod oauth_handlers;
 
 use crate::cli::AppConfig;
+use crate::logging::MLLogger;
 use crate::models::AnthropicRequest;
 use crate::router::Router;
 use crate::router::policy::{ConfigDrivenPolicy, RoutingPolicy};
@@ -30,6 +31,7 @@ pub struct AppState {
     pub token_store: TokenStore,
     pub config_path: std::path::PathBuf,
     pub policy_engine: Option<Arc<dyn RoutingPolicy>>,
+    pub ml_logger: MLLogger,
 }
 
 /// Start the HTTP server
@@ -56,6 +58,19 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         provider_registry.list_models().len()
     );
 
+    // Initialize ML logger
+    let ml_log_dir = std::path::PathBuf::from(&config.logging.ml_log_dir);
+    let ml_logger = MLLogger::new(
+        ml_log_dir,
+        config.logging.ml_logging_enabled,
+        config.logging.sampling_rate,
+    );
+
+    if config.logging.ml_logging_enabled {
+        info!("📊 ML logging enabled (dir: {}, sampling: {:.2})",
+            config.logging.ml_log_dir, config.logging.sampling_rate);
+    }
+
     // Initialize policy engine if enabled
     let policy_engine: Option<Arc<dyn RoutingPolicy>> = if config.policy.enabled {
         let policy = ConfigDrivenPolicy::new(
@@ -64,6 +79,7 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
             config.policy.risk.clone(),
             config.policy.capability.clone(),
             config.policy.providers.clone(),
+            ml_logger.clone(),
         );
         info!("🎯 Policy engine enabled with {} provider configs", config.policy.providers.len());
         Some(Arc::new(policy))
@@ -79,6 +95,7 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         token_store,
         config_path,
         policy_engine,
+        ml_logger,
     });
 
     // Build router
@@ -624,6 +641,9 @@ async fn handle_messages(
     headers: HeaderMap,
     Json(request_json): Json<serde_json::Value>,
 ) -> Result<Response, AppError> {
+    use std::time::Instant;
+    let start_time = Instant::now();
+
     let model = request_json
         .get("model")
         .and_then(|m| m.as_str())
@@ -654,11 +674,12 @@ async fn handle_messages(
     );
 
     // 2b. Apply policy engine if enabled
-    let policy_decision = if let Some(ref policy) = state.policy_engine {
+    let (policy_decision, request_id) = if let Some(ref policy) = state.policy_engine {
         use crate::router::context::RequestContext;
 
         // Build request context for policy evaluation
         let mut ctx = RequestContext::from_request(request_for_routing.clone());
+        let request_id = ctx.request_id.clone();
 
         // Extract budget override from X-Max-Cost header
         if let Some(budget_header) = headers.get("x-max-cost") {
@@ -670,7 +691,7 @@ async fn handle_messages(
         }
 
         // Get policy routing decision
-        match policy.choose_route(&ctx) {
+        let decision = match policy.choose_route(&ctx) {
             Ok(decision) => {
                 info!(
                     "🎯 Policy: {} → {}:{} (cost: ${:.4}, rationale: {})",
@@ -686,9 +707,12 @@ async fn handle_messages(
                 tracing::warn!("⚠️  Policy routing failed: {}, falling back to legacy routing", e);
                 None
             }
-        }
+        };
+        (decision, request_id)
     } else {
-        None
+        // Policy engine disabled, generate request_id
+        let request_id = uuid::Uuid::new_v4().to_string();
+        (None, request_id)
     };
 
     // 3. Try model mappings with fallback (1:N mapping)
@@ -814,10 +838,50 @@ async fn handle_messages(
                                 );
                             }
 
+                            // Log success event for ML training
+                            use crate::logging::{MLEvent, RequestSuccessEvent};
+                            let latency_ms = start_time.elapsed().as_millis() as u64;
+                            let ml_event = MLEvent::RequestSuccess(RequestSuccessEvent {
+                                timestamp: MLLogger::timestamp(),
+                                request_id: request_id.clone(),
+                                provider: mapping.provider.clone(),
+                                model: mapping.actual_model.clone(),
+                                input_tokens: response.usage.input_tokens,
+                                output_tokens: response.usage.output_tokens,
+                                total_tokens: response.usage.input_tokens + response.usage.output_tokens,
+                                actual_cost: 0.0, // TODO: Calculate actual cost from provider config
+                                latency_ms,
+                            });
+
+                            // Log asynchronously
+                            let logger = state.ml_logger.clone();
+                            tokio::spawn(async move {
+                                logger.log_event(ml_event).await;
+                            });
+
                             return Ok(Json(response).into_response());
                         }
                         Err(e) => {
                             info!("⚠️ Provider {} failed: {}, trying next fallback", mapping.provider, e);
+                            // Log failure event
+                            use crate::logging::{MLEvent, RequestFailureEvent};
+                            let latency_ms = start_time.elapsed().as_millis() as u64;
+                            let ml_event = MLEvent::RequestFailure(RequestFailureEvent {
+                                timestamp: MLLogger::timestamp(),
+                                request_id: request_id.clone(),
+                                provider: mapping.provider.clone(),
+                                model: mapping.actual_model.clone(),
+                                error_type: "provider_error".to_string(),
+                                error_message: e.to_string(),
+                                latency_ms,
+                            });
+
+                            // Log asynchronously
+                            let logger = state.ml_logger.clone();
+                            tokio::spawn(async move {
+                                logger.log_event(ml_event).await;
+                            });
+
                             continue;
                         }
                     }

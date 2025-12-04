@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub models: Vec<ModelConfig>,
     #[serde(default)]
     pub policy: PolicyConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
 }
 
 /// Server configuration
@@ -81,6 +83,44 @@ fn default_api_timeout() -> u64 {
 
 fn default_connect_timeout() -> u64 {
     10_000 // 10 seconds
+}
+
+/// ML logging configuration for training data collection
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LoggingConfig {
+    /// Enable ML event logging for training data collection
+    #[serde(default = "default_ml_logging_enabled")]
+    pub ml_logging_enabled: bool,
+
+    /// Directory for ML log files (JSONL format)
+    #[serde(default = "default_ml_log_dir")]
+    pub ml_log_dir: String,
+
+    /// Sampling rate for ML events (0.0 = disabled, 1.0 = log all)
+    #[serde(default = "default_sampling_rate")]
+    pub sampling_rate: f64,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            ml_logging_enabled: default_ml_logging_enabled(),
+            ml_log_dir: default_ml_log_dir(),
+            sampling_rate: default_sampling_rate(),
+        }
+    }
+}
+
+fn default_ml_logging_enabled() -> bool {
+    false // Disabled by default for privacy
+}
+
+fn default_ml_log_dir() -> String {
+    "ml-logs".to_string()
+}
+
+fn default_sampling_rate() -> f64 {
+    1.0 // Log all events when enabled
 }
 
 /// Router configuration
@@ -262,6 +302,12 @@ log_level = "info"
 [server.timeouts]
 api_timeout_ms = 600000      # 10 minutes
 connect_timeout_ms = 10000   # 10 seconds
+
+[logging]
+# ML logging for training data collection
+ml_logging_enabled = false   # Enable to collect routing decision data
+ml_log_dir = "ml-logs"       # Directory for JSONL log files
+sampling_rate = 1.0          # 1.0 = log all events, 0.5 = log 50%, etc.
 
 [router]
 # Default model to use when no routing conditions are met

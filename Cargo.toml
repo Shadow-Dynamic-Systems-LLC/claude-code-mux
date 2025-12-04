@@ -63,6 +63,7 @@ base64 = "0.22"            # Base64 encoding
 sha2 = "0.10"              # SHA-256 for PKCE
 rand = "0.8"               # Random generation for PKCE
 chrono = { version = "0.4", features = ["serde"] }  # Timestamps
+uuid = { version = "1", features = ["v4", "serde"] }  # Request ID generation
 url = "2"                  # URL parsing
 
 [target.'cfg(unix)'.dependencies]

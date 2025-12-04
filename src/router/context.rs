@@ -3,6 +3,9 @@ use crate::models::{AnthropicRequest, ContentBlock, MessageContent, SystemPrompt
 /// Extended request context for policy evaluation
 #[derive(Debug, Clone)]
 pub struct RequestContext {
+    /// Unique request identifier for logging and tracing
+    pub request_id: String,
+
     /// Original Anthropic request
     pub request: AnthropicRequest,
 
@@ -122,12 +125,14 @@ impl TaskCapability {
 impl RequestContext {
     /// Build request context from Anthropic request
     pub fn from_request(req: AnthropicRequest) -> Self {
+        let request_id = uuid::Uuid::new_v4().to_string();
         let token_estimate = Self::estimate_tokens(&req);
         let task_complexity = Self::classify_complexity(&req, token_estimate);
         let risk_level = Self::assess_risk(&req);
         let capabilities = Self::detect_capabilities(&req, token_estimate);
 
         Self {
+            request_id,
             requested_output_tokens: req.max_tokens as usize,
             token_estimate,
             task_complexity,

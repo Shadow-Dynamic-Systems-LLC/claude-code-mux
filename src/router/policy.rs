@@ -1,5 +1,6 @@
 use super::context::{RequestContext, RiskLevel, TaskCapability, TaskComplexity};
 use super::cost::{ProviderCostConfig, ProviderTrust, UsageTracker};
+use crate::logging::{MLEvent, MLLogger, RoutingDecisionEvent, InputFeatures, HeuristicResults, PolicyDecisionData, CandidateScore};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
@@ -39,6 +40,7 @@ pub struct ConfigDrivenPolicy {
     capability_config: CapabilityPolicyConfig,
     usage_tracker: Arc<RwLock<UsageTracker>>,
     provider_configs: Vec<ProviderCostConfig>,
+    ml_logger: MLLogger,
 }
 
 /// Cost policy configuration
@@ -156,6 +158,7 @@ impl ConfigDrivenPolicy {
         risk_config: RiskPolicyConfig,
         capability_config: CapabilityPolicyConfig,
         provider_configs: Vec<ProviderCostConfig>,
+        ml_logger: MLLogger,
     ) -> Self {
         // Initialize usage tracker with provider configs
         let mut tracker = UsageTracker::new();
@@ -170,6 +173,7 @@ impl ConfigDrivenPolicy {
             capability_config,
             usage_tracker: Arc::new(RwLock::new(tracker)),
             provider_configs,
+            ml_logger,
         }
     }
 
@@ -472,6 +476,75 @@ impl RoutingPolicy for ConfigDrivenPolicy {
                 } else {
                     vec![]
                 };
+
+                // Log routing decision for ML training
+                let ml_event = MLEvent::RoutingDecision(RoutingDecisionEvent {
+                    timestamp: MLLogger::timestamp(),
+                    request_id: ctx.request_id.clone(),
+                    input_features: InputFeatures {
+                        model_requested: ctx.request.model.clone(),
+                        message_count: ctx.request.messages.len(),
+                        total_chars: ctx.request.messages.iter()
+                            .map(|m| match &m.content {
+                                crate::models::MessageContent::Text(t) => t.len(),
+                                crate::models::MessageContent::Blocks(blocks) => {
+                                    blocks.iter().map(|block| match block {
+                                        crate::models::ContentBlock::Text { text } => text.len(),
+                                        crate::models::ContentBlock::Image { .. } => 100, // Estimate
+                                    }).sum()
+                                }
+                            })
+                            .sum(),
+                        estimated_tokens: ctx.token_estimate as usize,
+                        requested_output_tokens: ctx.requested_output_tokens as usize,
+                        has_system_prompt: ctx.request.system.is_some(),
+                        has_tools: ctx.has_tools,
+                        tool_count: ctx.tool_count,
+                        has_thinking: ctx.has_thinking,
+                        temperature: ctx.temperature,
+                        top_p: ctx.top_p,
+                    },
+                    heuristic_results: HeuristicResults {
+                        detected_complexity: format!("{:?}", ctx.task_complexity),
+                        detected_risk: format!("{:?}", ctx.risk_level),
+                        detected_capabilities: ctx.capabilities.iter()
+                            .map(|c| c.as_str().to_string())
+                            .collect(),
+                        contains_shell_commands: ctx.contains_shell_commands,
+                        touching_sensitive_paths: ctx.touching_sensitive_paths,
+                    },
+                    decision: PolicyDecisionData {
+                        chosen_provider: provider.clone(),
+                        chosen_model: model.clone(),
+                        final_score: *score,
+                        estimated_cost,
+                        matched_capabilities: matched_capabilities.clone(),
+                    },
+                    candidate_scores: {
+                        let budget = ctx.budget_override.unwrap_or(self.cost_config.max_cost_per_request);
+                        scored.iter()
+                            .map(|(p, m, s)| {
+                                let cost = tracker.effective_cost(p, m, ctx.token_estimate, ctx.requested_output_tokens);
+                                CandidateScore {
+                                    provider: p.clone(),
+                                    model: m.clone(),
+                                    total_score: *s,
+                                    cost_score: if cost > budget { 0.0 } else { 1.0 - (cost / budget).min(1.0) },
+                                    complexity_score: self.complexity_match_score(ctx, m),
+                                    risk_score: self.risk_compatibility_score(ctx, p),
+                                    capability_score: self.capability_match_score(ctx, p, m),
+                                    estimated_cost: cost,
+                                }
+                            })
+                            .collect()
+                    },
+                });
+
+                // Log asynchronously to avoid blocking
+                let logger = self.ml_logger.clone();
+                tokio::spawn(async move {
+                    logger.log_event(ml_event).await;
+                });
 
                 return Ok(RouteDecision {
                     provider: provider.clone(),
