@@ -1,4 +1,4 @@
-use crate::models::{AnthropicRequest, ContentBlock, MessageContent, SystemPrompt, Tool};
+use crate::models::{AnthropicRequest, ContentBlock, MessageContent, SystemPrompt};
 
 /// Extended request context for policy evaluation
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub struct RequestContext {
     pub top_p: f32,
     pub has_tools: bool,
     pub tool_count: usize,
+    #[allow(dead_code)]
     pub file_count: usize,
     pub has_thinking: bool,
 
@@ -35,6 +36,7 @@ pub struct RequestContext {
     pub capabilities: Vec<TaskCapability>,
 
     /// Metadata from headers or config
+    #[allow(dead_code)]
     pub origin_tag: Option<String>,
     pub budget_override: Option<f64>,
 }
@@ -82,6 +84,7 @@ pub enum TaskCapability {
 
 impl TaskCapability {
     /// Get all capability types
+    #[allow(dead_code)]
     pub fn all() -> Vec<Self> {
         vec![
             Self::Code,
@@ -108,6 +111,7 @@ impl TaskCapability {
     }
 
     /// Parse from string
+    #[allow(dead_code)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "code" => Some(Self::Code),
@@ -739,6 +743,7 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Tool;
 
     fn make_simple_request() -> AnthropicRequest {
         AnthropicRequest {

@@ -1,3 +1,3 @@
 pub mod openrouter;
 
-pub use openrouter::{OpenRouterModel, PricingCache};
+pub use openrouter::PricingCache;

@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 mod auth;
+mod cache;
 mod cli;
 mod logging;
 mod models;

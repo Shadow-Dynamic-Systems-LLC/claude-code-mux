@@ -56,6 +56,7 @@ once_cell = "1"            # Lazy statics
 async-trait = "0.1"        # Async trait support
 dirs = "5"                 # User directories
 regex = "1"                # Regular expressions
+moka = { version = "0.12", features = ["sync"] }  # Fast in-memory cache
 
 # OAuth & Auth
 oauth2 = "4"               # OAuth 2.0 client
@@ -77,6 +78,7 @@ criterion = "0.5"          # Benchmarking
 
 # Property Testing
 proptest = "1"
+tempfile = "3"
 
 [[bench]]
 name = "routing"

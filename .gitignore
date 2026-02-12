@@ -19,6 +19,11 @@ config/*.toml
 # Logs
 *.log
 logs/
+ml-logs/
+
+# Runtime artifacts
+nohup.out
+test.run
 
 # System
 .env

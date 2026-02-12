@@ -234,7 +234,8 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{PolicyConfig, RouterConfig, ServerConfig};
+    use crate::cache::CacheConfig;
+    use crate::cli::{LoggingConfig, PolicyConfig, RouterConfig, ServerConfig};
     use crate::models::{Message, MessageContent, ThinkingConfig};
 
     fn create_test_config() -> AppConfig {
@@ -251,6 +252,8 @@ mod tests {
             providers: vec![],
             models: vec![],
             policy: PolicyConfig::default(),
+            logging: LoggingConfig::default(),
+            cache: CacheConfig::default(),
         }
     }
 

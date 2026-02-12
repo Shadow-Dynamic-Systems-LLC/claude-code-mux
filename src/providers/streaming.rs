@@ -7,12 +7,15 @@ use std::task::{Context, Poll};
 /// SSE event from provider
 #[derive(Debug, Clone)]
 pub struct SseEvent {
+    #[allow(dead_code)]
     pub event: Option<String>,
+    #[allow(dead_code)]
     pub data: String,
 }
 
 impl SseEvent {
     /// Format as SSE output for client
+    #[allow(dead_code)]
     pub fn to_sse_string(&self) -> String {
         let mut output = String::new();
 
@@ -72,6 +75,7 @@ pub struct SseStream<S> {
 }
 
 impl<S> SseStream<S> {
+    #[allow(dead_code)]
     pub fn new(stream: S) -> Self {
         Self {
             inner: stream,

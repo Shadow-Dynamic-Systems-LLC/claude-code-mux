@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use crate::providers::ProviderConfig;
 use crate::router::cost::ProviderCostConfig;
 use crate::router::policy::{CostPolicyConfig, ComplexityPolicyConfig, RiskPolicyConfig, CapabilityPolicyConfig};
+use crate::cache::CacheConfig;
 
 /// Application configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -19,6 +20,8 @@ pub struct AppConfig {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    #[serde(default)]
+    pub cache: CacheConfig,
 }
 
 /// Server configuration
@@ -190,29 +193,14 @@ impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            cost: CostPolicyConfig {
-                max_cost_per_request: 1.0,
-                default_budget: 0.1,
-                cost_weight: 0.4,
-            },
-            complexity: ComplexityPolicyConfig {
-                complexity_weight: 0.4,
-                simple_models: vec![],
-                moderate_models: vec![],
-                complex_models: vec![],
-            },
-            risk: RiskPolicyConfig {
-                risk_weight: 0.2,
-                high_risk_allowed: vec![],
-                medium_risk_allowed: vec![],
-            },
+            cost: CostPolicyConfig::default(),
+            complexity: ComplexityPolicyConfig::default(),
+            risk: RiskPolicyConfig::default(),
             capability: CapabilityPolicyConfig::default(),
             providers: vec![],
         }
     }
 }
-
-impl ModelConfig {}
 
 impl AppConfig {
     /// Get default config file path
@@ -309,6 +297,12 @@ ml_logging_enabled = false   # Enable to collect routing decision data
 ml_log_dir = "ml-logs"       # Directory for JSONL log files
 sampling_rate = 1.0          # 1.0 = log all events, 0.5 = log 50%, etc.
 
+[cache]
+# Response cache configuration (only caches deterministic requests with temperature = 0)
+enabled = true               # Enable response caching
+max_capacity = 1000          # Maximum number of cached responses
+ttl_seconds = 3600           # Cache entry time-to-live (1 hour)
+
 [router]
 # Default model to use when no routing conditions are met
 # You MUST configure at least one provider and model before using CCM
@@ -387,42 +381,52 @@ default = "placeholder-model"
     }
 }
 
-// TODO: Re-enable these tests by adding tempfile to dev-dependencies
-// #[cfg(test)]
-// mod tests {
-//     use super::*;
-//     use std::io::Write;
-//     use tempfile::NamedTempFile;
-//
-//     #[test]
-//     fn test_parse_toml_config() {
-//         let config_content = r#"
-// [server]
-// port = 3456
-// host = "127.0.0.1"
-// log_level = "info"
-//
-// [server.timeouts]
-// api_timeout_ms = 600000
-// connect_timeout_ms = 10000
-//
-// [litellm]
-// endpoint = "http://localhost:4000"
-// api_key = "anything"
-//
-// [router]
-// default = "default"
-// think = "think"
-//         "#;
-//
-//         let mut temp_file = NamedTempFile::new().unwrap();
-//         temp_file.write_all(config_content.as_bytes()).unwrap();
-//
-//         let config = AppConfig::from_file(&temp_file.path().to_path_buf()).unwrap();
-//
-//         assert_eq!(config.server.port, 3456);
-//         assert_eq!(config.litellm.endpoint, "http://localhost:4000");
-//         assert_eq!(config.litellm.api_key, "anything");
-//         assert_eq!(config.router.default, "default");
-//     }
-// }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_parse_toml_config() {
+        let config_content = r#"
+[server]
+port = 3456
+host = "127.0.0.1"
+log_level = "info"
+
+[server.timeouts]
+api_timeout_ms = 600000
+connect_timeout_ms = 10000
+
+[router]
+default = "test-default"
+think = "test-think"
+"#;
+
+        let mut temp_file = NamedTempFile::new().unwrap();
+        temp_file.write_all(config_content.as_bytes()).unwrap();
+
+        let config = AppConfig::from_file(&temp_file.path().to_path_buf()).unwrap();
+
+        assert_eq!(config.server.port, 3456);
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.timeouts.api_timeout_ms, 600_000);
+        assert_eq!(config.router.default, "test-default");
+        assert_eq!(config.router.think, Some("test-think".to_string()));
+    }
+
+    #[test]
+    fn test_policy_defaults_sum_to_one() {
+        let policy = PolicyConfig::default();
+        let total = policy.cost.cost_weight
+            + policy.complexity.complexity_weight
+            + policy.risk.risk_weight
+            + policy.capability.capability_weight;
+        assert!(
+            (total - 1.0).abs() < 0.001,
+            "Policy weights should sum to 1.0, got {}",
+            total
+        );
+    }
+}

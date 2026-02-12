@@ -184,6 +184,7 @@ impl UsageTracker {
     }
 
     /// Get all registered providers
+    #[allow(dead_code)]
     pub fn list_providers(&self) -> Vec<(String, String)> {
         self.buckets
             .values()
@@ -192,6 +193,7 @@ impl UsageTracker {
     }
 
     /// Get usage stats for a provider
+    #[allow(dead_code)]
     pub fn get_usage(&self, provider: &str, model: &str) -> Option<(u64, u32, f64)> {
         let key = format!("{}:{}", provider, model);
         self.buckets.get(&key).map(|b| {
@@ -245,6 +247,7 @@ mod tests {
             latency_class: LatencyClass::Medium,
             trust_level: ProviderTrust::Full,
             requires_thinking: None,
+            capabilities: vec![],
         }
     }
 

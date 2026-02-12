@@ -11,6 +11,7 @@ use std::collections::HashMap;
 /// 2. API Key (Google AI Studio) - Uses public Gemini API
 /// 3. Vertex AI (Google Cloud) - Uses Vertex AI API
 pub struct GeminiProvider {
+    #[allow(dead_code)]
     pub name: String,
     pub api_key: Option<String>,
     pub base_url: String,
@@ -865,6 +866,7 @@ struct GeminiCandidate {
 struct GeminiUsageMetadata {
     prompt_token_count: Option<i32>,
     candidates_token_count: Option<i32>,
+    #[allow(dead_code)]
     total_token_count: Option<i32>,
 }
 
@@ -899,6 +901,7 @@ struct CodeAssistInnerRequest {
 struct CodeAssistResponse {
     response: GeminiResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(dead_code)]
     trace_id: Option<String>,
 }
 
@@ -909,6 +912,7 @@ struct GeminiErrorResponse {
     error: GeminiError,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct GeminiError {
     code: u16,

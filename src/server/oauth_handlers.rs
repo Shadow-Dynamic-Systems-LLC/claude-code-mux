@@ -1,13 +1,13 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::Html,
     Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::auth::{OAuthClient, OAuthConfig, TokenStore};
+use crate::auth::{OAuthClient, OAuthConfig};
 
 use super::AppState;
 
@@ -264,6 +264,7 @@ pub async fn oauth_refresh_token(
 #[derive(Debug, Deserialize)]
 pub struct OAuthCallbackQuery {
     pub code: Option<String>,
+    #[allow(dead_code)]
     pub state: Option<String>,
     pub error: Option<String>,
     pub error_description: Option<String>,

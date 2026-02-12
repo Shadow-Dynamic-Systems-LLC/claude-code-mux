@@ -1,6 +1,7 @@
 mod openai_compat;
 mod oauth_handlers;
 
+use crate::cache::ResponseCache;
 use crate::cli::AppConfig;
 use crate::logging::MLLogger;
 use crate::models::AnthropicRequest;
@@ -12,9 +13,7 @@ use crate::auth::TokenStore;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{
-        Html, IntoResponse, Response, sse::{Event, Sse},
-    },
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Form, Json, Router as AxumRouter,
 };
@@ -33,6 +32,8 @@ pub struct AppState {
     pub config_path: std::path::PathBuf,
     pub policy_engine: Option<Arc<dyn RoutingPolicy>>,
     pub ml_logger: MLLogger,
+    pub cache: ResponseCache,
+    pub pricing_cache: PricingCache,
 }
 
 /// Start the HTTP server
@@ -59,17 +60,22 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         provider_registry.list_models().len()
     );
 
-    // Fetch OpenRouter pricing (cached, auto-refreshes if > 24h old)
+    // Initialize pricing cache (fetching happens in background to not block startup)
     let pricing_cache = PricingCache::new();
-    match pricing_cache.get_pricing().await {
-        Ok(models) => {
-            info!("💰 Loaded pricing for {} OpenRouter models", models.len());
+
+    // Spawn background task to fetch pricing and populate in-memory index
+    let bg_pricing_cache = pricing_cache.clone();
+    tokio::spawn(async move {
+        match bg_pricing_cache.get_pricing().await {
+            Ok(models) => {
+                info!("💰 Loaded pricing for {} OpenRouter models", models.len());
+            }
+            Err(e) => {
+                tracing::warn!("⚠️  Failed to load OpenRouter pricing: {}", e);
+                tracing::warn!("   Cost calculations will return $0 until pricing is available");
+            }
         }
-        Err(e) => {
-            tracing::warn!("⚠️  Failed to load OpenRouter pricing: {}", e);
-            tracing::warn!("   Continuing without pricing data...");
-        }
-    }
+    });
 
     // Initialize ML logger
     let ml_log_dir = std::path::PathBuf::from(&config.logging.ml_log_dir);
@@ -82,6 +88,13 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
     if config.logging.ml_logging_enabled {
         info!("📊 ML logging enabled (dir: {}, sampling: {:.2})",
             config.logging.ml_log_dir, config.logging.sampling_rate);
+    }
+
+    // Initialize response cache
+    let cache = ResponseCache::new(config.cache.clone());
+    if config.cache.enabled {
+        info!("💾 Response cache enabled (capacity: {}, ttl: {}s)",
+            config.cache.max_capacity, config.cache.ttl_seconds);
     }
 
     // Initialize policy engine if enabled
@@ -109,6 +122,8 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         config_path,
         policy_engine,
         ml_logger,
+        cache,
+        pricing_cache,
     });
 
     // Build router
@@ -126,6 +141,8 @@ pub async fn start_server(config: AppConfig, config_path: std::path::PathBuf) ->
         .route("/api/config/json", get(get_config_json))
         .route("/api/config/json", post(update_config_json))
         .route("/api/restart", post(restart_server))
+        .route("/api/cache/stats", get(get_cache_stats))
+        .route("/api/cache/clear", post(clear_cache))
         // OAuth endpoints
         .route("/api/oauth/authorize", post(oauth_handlers::oauth_authorize))
         .route("/api/oauth/exchange", post(oauth_handlers::oauth_exchange))
@@ -187,10 +204,25 @@ async fn health_check() -> impl IntoResponse {
     }))
 }
 
+/// Get cache statistics
+async fn get_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let stats = state.cache.stats();
+    Json(stats)
+}
+
+/// Clear the response cache
+async fn clear_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.cache.clear();
+    Json(serde_json::json!({
+        "status": "ok",
+        "message": "Cache cleared successfully"
+    }))
+}
+
 /// REMOVED: This endpoint was for LiteLLM integration which has been removed.
 /// Models are now managed through the provider registry and config.
 async fn get_models(State(_state): State<Arc<AppState>>) -> Result<Json<serde_json::Value>, AppError> {
-    Err(AppError::ParseError("This endpoint has been removed. Use /api/models-config instead.".to_string()))
+    Err(AppError::Parse("This endpoint has been removed. Use /api/models-config instead.".to_string()))
 }
 
 /// Get current routing configuration
@@ -225,11 +257,11 @@ async fn update_config(
 ) -> Result<Html<String>, AppError> {
     // Read current config
     let config_path = &state.config_path;
-    let config_str = std::fs::read_to_string(config_path)
-        .map_err(|e| AppError::ParseError(format!("Failed to read config: {}", e)))?;
+    let config_str = tokio::fs::read_to_string(config_path).await
+        .map_err(|e| AppError::Parse(format!("Failed to read config: {}", e)))?;
 
     let mut config: toml::Value = toml::from_str(&config_str)
-        .map_err(|e| AppError::ParseError(format!("Failed to parse config: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Failed to parse config: {}", e)))?;
 
     // Update router section
     if let Some(router) = config.get_mut("router").and_then(|v| v.as_table_mut()) {
@@ -250,10 +282,10 @@ async fn update_config(
 
     // Write back to file
     let new_config_str = toml::to_string_pretty(&config)
-        .map_err(|e| AppError::ParseError(format!("Failed to serialize config: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Failed to serialize config: {}", e)))?;
 
-    std::fs::write(config_path, new_config_str)
-        .map_err(|e| AppError::ParseError(format!("Failed to write config: {}", e)))?;
+    tokio::fs::write(config_path, new_config_str).await
+        .map_err(|e| AppError::Parse(format!("Failed to write config: {}", e)))?;
 
     info!("✅ Configuration updated successfully");
 
@@ -318,17 +350,17 @@ async fn update_config_json(
     let config_path = &state.config_path;
 
     // Read current config
-    let config_str = std::fs::read_to_string(config_path)
-        .map_err(|e| AppError::ParseError(format!("Failed to read config: {}", e)))?;
+    let config_str = tokio::fs::read_to_string(config_path).await
+        .map_err(|e| AppError::Parse(format!("Failed to read config: {}", e)))?;
 
     let mut config: toml::Value = toml::from_str(&config_str)
-        .map_err(|e| AppError::ParseError(format!("Failed to parse config: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Failed to parse config: {}", e)))?;
 
     // Update providers section
     if let Some(providers) = new_config.get("providers") {
         // Convert from serde_json::Value to toml::Value
         let providers_toml: toml::Value = serde_json::from_str(&providers.to_string())
-            .map_err(|e| AppError::ParseError(format!("Failed to convert providers: {}", e)))?;
+            .map_err(|e| AppError::Parse(format!("Failed to convert providers: {}", e)))?;
 
         if let Some(table) = config.as_table_mut() {
             table.insert("providers".to_string(), providers_toml);
@@ -339,7 +371,7 @@ async fn update_config_json(
     if let Some(models) = new_config.get("models") {
         // Convert from serde_json::Value to toml::Value
         let models_toml: toml::Value = serde_json::from_str(&models.to_string())
-            .map_err(|e| AppError::ParseError(format!("Failed to convert models: {}", e)))?;
+            .map_err(|e| AppError::Parse(format!("Failed to convert models: {}", e)))?;
 
         if let Some(table) = config.as_table_mut() {
             table.insert("models".to_string(), models_toml);
@@ -384,10 +416,10 @@ async fn update_config_json(
 
     // Write back to file
     let new_config_str = toml::to_string_pretty(&config)
-        .map_err(|e| AppError::ParseError(format!("Failed to serialize config: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Failed to serialize config: {}", e)))?;
 
-    std::fs::write(config_path, new_config_str)
-        .map_err(|e| AppError::ParseError(format!("Failed to write config: {}", e)))?;
+    tokio::fs::write(config_path, new_config_str).await
+        .map_err(|e| AppError::Parse(format!("Failed to write config: {}", e)))?;
 
     info!("✅ Configuration updated successfully via admin UI");
 
@@ -507,6 +539,67 @@ start "" "{}" start --port {}
     Ok(())
 }
 
+/// Resolve provider override from headers and/or policy engine decision.
+/// Returns (forced_provider_name, allow_fallback).
+fn resolve_provider_override(
+    headers: &HeaderMap,
+    policy_decision: Option<&crate::router::policy::RouteDecision>,
+) -> (Option<String>, bool) {
+    if let Some(policy_dec) = policy_decision {
+        // Policy engine: preference with fallback
+        (Some(policy_dec.provider.clone()), true)
+    } else if let Some(provider_from_header) = headers
+        .get("x-provider")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        // X-Provider header: hard constraint without fallback
+        (Some(provider_from_header.to_string()), false)
+    } else {
+        // No override: use priority order
+        (None, false)
+    }
+}
+
+/// Sort and filter model mappings based on provider override.
+/// Returns the sorted mappings or an error if a forced provider isn't found.
+fn resolve_sorted_mappings(
+    mappings: &[crate::cli::ModelMapping],
+    forced_provider_name: Option<&str>,
+    allow_fallback: bool,
+    model_name: &str,
+) -> Result<Vec<crate::cli::ModelMapping>, AppError> {
+    let mut sorted = mappings.to_vec();
+
+    if let Some(provider_name) = forced_provider_name {
+        if allow_fallback {
+            // Reorder to prioritize selected provider, keep others as fallback
+            sorted.sort_by_key(|m| {
+                if m.provider == provider_name {
+                    0 // Selected provider first
+                } else {
+                    m.priority + 1000 // Others follow in priority order
+                }
+            });
+            info!("🎯 Using provider: {} (with fallback)", provider_name);
+        } else {
+            // Hard constraint, no fallback
+            sorted.retain(|m| m.provider == provider_name);
+            if sorted.is_empty() {
+                return Err(AppError::Routing(format!(
+                    "Provider '{}' not found in mappings for model '{}'",
+                    provider_name, model_name
+                )));
+            }
+            info!("🎯 Using forced provider: {} (no fallback)", provider_name);
+        }
+    } else {
+        sorted.sort_by_key(|m| m.priority);
+    }
+
+    Ok(sorted)
+}
+
 /// Handle /v1/chat/completions requests (OpenAI-compatible endpoint)
 async fn handle_openai_chat_completions(
     State(state): State<Arc<AppState>>,
@@ -518,7 +611,7 @@ async fn handle_openai_chat_completions(
 
     // 1. Transform OpenAI request to Anthropic format
     let mut anthropic_request = openai_compat::transform_openai_to_anthropic(openai_request)
-        .map_err(|e| AppError::ParseError(format!("Failed to transform OpenAI request: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Failed to transform OpenAI request: {}", e)))?;
 
     info!("Transformed OpenAI request to Anthropic format");
 
@@ -526,79 +619,37 @@ async fn handle_openai_chat_completions(
     let decision = state
         .router
         .route(&mut anthropic_request)
-        .map_err(|e| AppError::RoutingError(e.to_string()))?;
+        .map_err(|e| AppError::Routing(e.to_string()))?;
 
-    info!(
-        "🎯 Routed to: {} ({})",
-        decision.model_name, decision.route_type
-    );
+    info!("🎯 Routed to: {} ({})", decision.model_name, decision.route_type);
 
     // 3. Try model mappings with fallback (1:N mapping)
     if let Some(model_config) = state.config.models.iter().find(|m| m.name == decision.model_name) {
         info!("📋 Found {} provider mappings for model: {}", model_config.mappings.len(), decision.model_name);
 
-        // Check for X-Provider header to override priority
-        let forced_provider = headers
-            .get("x-provider")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        // OpenAI endpoint doesn't use policy engine — only X-Provider header
+        let (forced, allow_fb) = resolve_provider_override(&headers, None);
+        let sorted_mappings = resolve_sorted_mappings(
+            &model_config.mappings, forced.as_deref(), allow_fb, &decision.model_name,
+        )?;
 
-        if let Some(ref provider_name) = forced_provider {
-            info!("🎯 Using forced provider from X-Provider header: {}", provider_name);
-        }
-
-        // Sort mappings by priority (or filter by forced provider)
-        let mut sorted_mappings = model_config.mappings.clone();
-
-        if let Some(ref provider_name) = forced_provider {
-            // Filter to only the specified provider
-            sorted_mappings.retain(|m| m.provider == *provider_name);
-            if sorted_mappings.is_empty() {
-                return Err(AppError::RoutingError(format!(
-                    "Provider '{}' not found in mappings for model '{}'",
-                    provider_name, decision.model_name
-                )));
-            }
-        } else {
-            // Use priority ordering
-            sorted_mappings.sort_by_key(|m| m.priority);
-        }
-
-        // Try each mapping in priority order (or just the forced one)
         for (idx, mapping) in sorted_mappings.iter().enumerate() {
-            info!(
-                "🔄 Trying mapping {}/{}: provider={}, actual_model={}",
-                idx + 1,
-                sorted_mappings.len(),
-                mapping.provider,
-                mapping.actual_model
-            );
+            info!("🔄 Trying mapping {}/{}: provider={}, actual_model={}",
+                idx + 1, sorted_mappings.len(), mapping.provider, mapping.actual_model);
 
-            // Try to get provider from registry
             if let Some(provider) = state.provider_registry.get_provider(&mapping.provider) {
-                // Update model to actual model name
                 anthropic_request.model = mapping.actual_model.clone();
 
-                // Check if streaming is requested
-                let is_streaming = anthropic_request.stream == Some(true);
-
-                if is_streaming {
-                    // Streaming not fully implemented for OpenAI format yet
-                    info!("⚠️ Streaming requested but not fully supported for OpenAI format, falling back to non-streaming");
+                if anthropic_request.stream == Some(true) {
+                    info!("⚠️ Streaming not fully supported for OpenAI format, falling back to non-streaming");
                 }
 
-                // Non-streaming request
                 match provider.send_message(anthropic_request.clone()).await {
                     Ok(anthropic_response) => {
                         info!("✅ Request succeeded with provider: {}", mapping.provider);
-
-                        // Transform Anthropic response to OpenAI format
                         let openai_response = openai_compat::transform_anthropic_to_openai(
-                            anthropic_response,
-                            model.clone(),
+                            anthropic_response, model.clone(),
                         );
-
                         return Ok(Json(openai_response).into_response());
                     }
                     Err(e) => {
@@ -613,38 +664,27 @@ async fn handle_openai_chat_completions(
         }
 
         error!("❌ All provider mappings failed for model: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
+        Err(AppError::Provider(format!(
             "All {} provider mappings failed for model: {}",
-            sorted_mappings.len(),
-            decision.model_name
-        )));
+            sorted_mappings.len(), decision.model_name
+        )))
     } else {
-        // No model mapping found, try direct provider registry lookup (backward compatibility)
+        // No model mapping found, try direct provider registry lookup
         if let Ok(provider) = state.provider_registry.get_provider_for_model(&decision.model_name) {
             info!("📦 Using provider from registry (direct lookup): {}", decision.model_name);
-
-            // Update model to routed model
             anthropic_request.model = decision.model_name.clone();
 
-            // Call provider
-            let anthropic_response = provider.send_message(anthropic_request)
-                .await
-                .map_err(|e| AppError::ProviderError(e.to_string()))?;
+            let anthropic_response = provider.send_message(anthropic_request).await
+                .map_err(|e| AppError::Provider(e.to_string()))?;
 
-            // Transform to OpenAI format
-            let openai_response = openai_compat::transform_anthropic_to_openai(
-                anthropic_response,
-                model,
-            );
-
+            let openai_response = openai_compat::transform_anthropic_to_openai(anthropic_response, model);
             return Ok(Json(openai_response).into_response());
         }
 
         error!("❌ No model mapping or provider found for model: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
-            "No model mapping or provider found for model: {}",
-            decision.model_name
-        )));
+        Err(AppError::Provider(format!(
+            "No model mapping or provider found for model: {}", decision.model_name
+        )))
     }
 }
 
@@ -668,33 +708,43 @@ async fn handle_messages(
         tracing::debug!("📥 Incoming request body:\n{}", json_str);
     }
 
-    // 1. Parse request for routing decision (mutable for tag extraction)
-    let mut request_for_routing: AnthropicRequest = serde_json::from_value(request_json.clone())
+    // 1. Parse request once — clone for provider calls, mutate original for routing
+    let mut request_for_routing: AnthropicRequest = serde_json::from_value(request_json)
         .map_err(|e| {
             tracing::error!("❌ Failed to parse request: {}", e);
-            AppError::ParseError(format!("Invalid request format: {}", e))
+            AppError::Parse(format!("Invalid request format: {}", e))
         })?;
+
+    let original_model = request_for_routing.model.clone();
+
+    // 1b. Check cache for deterministic requests (temperature = 0)
+    if state.cache.is_cacheable(&request_for_routing) {
+        let cache_key = state.cache.generate_key(&request_for_routing);
+
+        if let Some(cached_response) = state.cache.get(&cache_key) {
+            let elapsed = start_time.elapsed();
+            info!("💾 Cache hit! Returned in {:.3}ms", elapsed.as_secs_f64() * 1000.0);
+
+            use crate::providers::ProviderResponse;
+            return Ok(Json::<ProviderResponse>(cached_response).into_response());
+        }
+    }
 
     // 2. Route the request (may modify system prompt to remove CCM-SUBAGENT-MODEL tag)
     let decision = state
         .router
         .route(&mut request_for_routing)
-        .map_err(|e| AppError::RoutingError(e.to_string()))?;
+        .map_err(|e| AppError::Routing(e.to_string()))?;
 
-    info!(
-        "🎯 Routed to: {} (route_type: {:?})",
-        decision.model_name, decision.route_type
-    );
+    info!("🎯 Routed to: {} (route_type: {:?})", decision.model_name, decision.route_type);
 
     // 2b. Apply policy engine if enabled
     let (policy_decision, request_id) = if let Some(ref policy) = state.policy_engine {
         use crate::router::context::RequestContext;
 
-        // Build request context for policy evaluation
         let mut ctx = RequestContext::from_request(request_for_routing.clone());
         let request_id = ctx.request_id.clone();
 
-        // Extract budget override from X-Max-Cost header
         if let Some(budget_header) = headers.get("x-max-cost") {
             if let Ok(budget_str) = budget_header.to_str() {
                 if let Ok(budget) = budget_str.parse::<f64>() {
@@ -703,16 +753,12 @@ async fn handle_messages(
             }
         }
 
-        // Get policy routing decision
         let decision = match policy.choose_route(&ctx) {
             Ok(decision) => {
                 info!(
                     "🎯 Policy: {} → {}:{} (cost: ${:.4}, rationale: {})",
-                    decision.model.clone(),
-                    decision.provider,
-                    decision.model,
-                    decision.estimated_cost,
-                    decision.rationale
+                    decision.model.clone(), decision.provider, decision.model,
+                    decision.estimated_cost, decision.rationale
                 );
                 Some(decision)
             }
@@ -723,7 +769,6 @@ async fn handle_messages(
         };
         (decision, request_id)
     } else {
-        // Policy engine disabled, generate request_id
         let request_id = uuid::Uuid::new_v4().to_string();
         (None, request_id)
     };
@@ -732,96 +777,45 @@ async fn handle_messages(
     if let Some(model_config) = state.config.models.iter().find(|m| m.name == decision.model_name) {
         info!("📋 Found {} provider mappings for model: {}", model_config.mappings.len(), decision.model_name);
 
-        // Check for provider override (priority: policy > X-Provider header > priority order)
-        let forced_provider = if let Some(ref policy_dec) = policy_decision {
-            // Policy engine selected a specific provider
-            Some(policy_dec.provider.clone())
-        } else {
-            // Check X-Provider header
-            headers
-                .get("x-provider")
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        };
+        let (forced, allow_fb) = resolve_provider_override(&headers, policy_decision.as_ref());
+        let sorted_mappings = resolve_sorted_mappings(
+            &model_config.mappings, forced.as_deref(), allow_fb, &decision.model_name,
+        )?;
 
-        if let Some(ref provider_name) = forced_provider {
-            if policy_decision.is_some() {
-                info!("🎯 Using provider from policy engine: {}", provider_name);
-            } else {
-                info!("🎯 Using forced provider from X-Provider header: {}", provider_name);
-            }
-        }
-
-        // Sort mappings by priority (or filter by forced provider)
-        let mut sorted_mappings = model_config.mappings.clone();
-
-        if let Some(ref provider_name) = forced_provider {
-            // Filter to only the specified provider
-            sorted_mappings.retain(|m| m.provider == *provider_name);
-            if sorted_mappings.is_empty() {
-                return Err(AppError::RoutingError(format!(
-                    "Provider '{}' not found in mappings for model '{}'",
-                    provider_name, decision.model_name
-                )));
-            }
-        } else {
-            // Use priority ordering
-            sorted_mappings.sort_by_key(|m| m.priority);
-        }
-
-        // Try each mapping in priority order (or just the forced one)
         for (idx, mapping) in sorted_mappings.iter().enumerate() {
-            info!(
-                "🔄 Trying mapping {}/{}: provider={}, actual_model={}",
-                idx + 1,
-                sorted_mappings.len(),
-                mapping.provider,
-                mapping.actual_model
-            );
+            info!("🔄 Trying mapping {}/{}: provider={}, actual_model={}",
+                idx + 1, sorted_mappings.len(), mapping.provider, mapping.actual_model);
 
-            // Try to get provider from registry
             if let Some(provider) = state.provider_registry.get_provider(&mapping.provider) {
-                // Trust the model mapping configuration - no need to validate
-
-                // Parse request as Anthropic format
-                let mut anthropic_request: AnthropicRequest = serde_json::from_value(request_json.clone())
-                    .map_err(|e| AppError::ParseError(format!("Invalid request format: {}", e)))?;
-
-                // Save original model name for response
-                let original_model = anthropic_request.model.clone();
-
-                // Update model to actual model name
+                // Clone the already-parsed request instead of re-parsing JSON
+                let mut anthropic_request = request_for_routing.clone();
                 anthropic_request.model = mapping.actual_model.clone();
 
-                // Update system if modified during routing
-                anthropic_request.system = request_for_routing.system.clone();
-
-                // Check if streaming is requested
                 let is_streaming = anthropic_request.stream == Some(true);
 
                 if is_streaming {
-                    // Streaming request
                     info!("🌊 Streaming request to provider: {}", mapping.provider);
 
                     match provider.send_message_stream(anthropic_request).await {
                         Ok(stream) => {
                             info!("✅ Streaming request started with provider: {}", mapping.provider);
 
-                            // Convert byte stream to SSE response
-                            // The provider returns raw bytes (SSE format), we pass them through
-                            let sse_stream = stream.map(|result| {
-                                result.map(|bytes| {
-                                    // Convert bytes to string for SSE event
-                                    let data = String::from_utf8_lossy(&bytes).to_string();
-                                    Event::default().data(data)
-                                }).map_err(|e| {
+                            // Pass raw SSE bytes through directly — do NOT re-wrap
+                            let body_stream = stream.map(|result| {
+                                result.map_err(|e| {
                                     error!("Stream error: {}", e);
-                                    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+                                    std::io::Error::other(e.to_string())
                                 })
                             });
+                            let body = axum::body::Body::from_stream(body_stream);
+                            let response = Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .header("cache-control", "no-cache")
+                                .header("connection", "keep-alive")
+                                .body(body)
+                                .unwrap();
 
-                            return Ok(Sse::new(sse_stream).into_response());
+                            return Ok(response.into_response());
                         }
                         Err(e) => {
                             info!("⚠️ Provider {} streaming failed: {}, trying next fallback", mapping.provider, e);
@@ -829,31 +823,42 @@ async fn handle_messages(
                         }
                     }
                 } else {
-                    // Non-streaming request (original behavior)
                     match provider.send_message(anthropic_request).await {
                         Ok(mut response) => {
-                            // Restore original model name in response
-                            response.model = original_model;
+                            response.model = original_model.clone();
                             info!("✅ Request succeeded with provider: {}, response model: {}", mapping.provider, response.model);
 
-                            // Record usage for policy engine if enabled
+                            // Record usage for policy engine
                             if let Some(ref policy) = state.policy_engine {
                                 let usage = &response.usage;
                                 let total_tokens = usage.input_tokens + usage.output_tokens;
                                 policy.record_usage(&mapping.provider, &mapping.actual_model, total_tokens as u64);
                                 tracing::debug!(
                                     "📊 Recorded usage: {}:{} - {} tokens (in: {}, out: {})",
-                                    mapping.provider,
-                                    mapping.actual_model,
-                                    total_tokens,
-                                    usage.input_tokens,
-                                    usage.output_tokens
+                                    mapping.provider, mapping.actual_model,
+                                    total_tokens, usage.input_tokens, usage.output_tokens
                                 );
                             }
 
                             // Log success event for ML training
+                            // Prefer policy engine's subscription-aware cost; fall back to
+                            // OpenRouter per-token pricing for pay-as-you-go providers
                             use crate::logging::{MLEvent, RequestSuccessEvent};
                             let latency_ms = start_time.elapsed().as_millis() as u64;
+                            let actual_cost = if let Some(ref pd) = policy_decision {
+                                pd.estimated_cost
+                            } else {
+                                state
+                                    .pricing_cache
+                                    .calculate_cost(
+                                        &mapping.actual_model,
+                                        response.usage.input_tokens,
+                                        response.usage.output_tokens,
+                                    )
+                                    .await
+                                    .unwrap_or(0.0)
+                            };
+
                             let ml_event = MLEvent::RequestSuccess(RequestSuccessEvent {
                                 timestamp: MLLogger::timestamp(),
                                 request_id: request_id.clone(),
@@ -862,21 +867,24 @@ async fn handle_messages(
                                 input_tokens: response.usage.input_tokens,
                                 output_tokens: response.usage.output_tokens,
                                 total_tokens: response.usage.input_tokens + response.usage.output_tokens,
-                                actual_cost: 0.0, // TODO: Calculate actual cost from provider config
+                                actual_cost,
                                 latency_ms,
                             });
 
-                            // Log asynchronously
                             let logger = state.ml_logger.clone();
-                            tokio::spawn(async move {
-                                logger.log_event(ml_event).await;
-                            });
+                            tokio::spawn(async move { logger.log_event(ml_event).await; });
+
+                            // Cache if request is deterministic (temperature = 0)
+                            if state.cache.is_cacheable(&request_for_routing) {
+                                let cache_key = state.cache.generate_key(&request_for_routing);
+                                state.cache.insert(cache_key, response.clone());
+                            }
 
                             return Ok(Json(response).into_response());
                         }
                         Err(e) => {
                             info!("⚠️ Provider {} failed: {}, trying next fallback", mapping.provider, e);
-                            // Log failure event
+
                             use crate::logging::{MLEvent, RequestFailureEvent};
                             let latency_ms = start_time.elapsed().as_millis() as u64;
                             let ml_event = MLEvent::RequestFailure(RequestFailureEvent {
@@ -889,11 +897,8 @@ async fn handle_messages(
                                 latency_ms,
                             });
 
-                            // Log asynchronously
                             let logger = state.ml_logger.clone();
-                            tokio::spawn(async move {
-                                logger.log_event(ml_event).await;
-                            });
+                            tokio::spawn(async move { logger.log_event(ml_event).await; });
 
                             continue;
                         }
@@ -906,46 +911,29 @@ async fn handle_messages(
         }
 
         error!("❌ All provider mappings failed for model: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
+        Err(AppError::Provider(format!(
             "All {} provider mappings failed for model: {}",
-            sorted_mappings.len(),
-            decision.model_name
-        )));
+            sorted_mappings.len(), decision.model_name
+        )))
     } else {
-        // No model mapping found, try direct provider registry lookup (backward compatibility)
+        // No model mapping found, try direct provider registry lookup
         if let Ok(provider) = state.provider_registry.get_provider_for_model(&decision.model_name) {
             info!("📦 Using provider from registry (direct lookup): {}", decision.model_name);
 
-            // Parse request as Anthropic format
-            let mut anthropic_request: AnthropicRequest = serde_json::from_value(request_json.clone())
-                .map_err(|e| AppError::ParseError(format!("Invalid request format: {}", e)))?;
-
-            // Save original model name for response
-            let original_model = anthropic_request.model.clone();
-
-            // Update model to routed model
+            let mut anthropic_request = request_for_routing;
             anthropic_request.model = decision.model_name.clone();
 
-            // Update system if modified during routing
-            anthropic_request.system = request_for_routing.system.clone();
+            let mut provider_response = provider.send_message(anthropic_request).await
+                .map_err(|e| AppError::Provider(e.to_string()))?;
 
-            // Call provider
-            let mut provider_response = provider.send_message(anthropic_request)
-                .await
-                .map_err(|e| AppError::ProviderError(e.to_string()))?;
-
-            // Restore original model name in response
             provider_response.model = original_model;
-
-            // Return provider response
             return Ok(Json(provider_response).into_response());
         }
 
         error!("❌ No model mapping or provider found for model: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
-            "No model mapping or provider found for model: {}",
-            decision.model_name
-        )));
+        Err(AppError::Provider(format!(
+            "No model mapping or provider found for model: {}", decision.model_name
+        )))
     }
 }
 
@@ -960,7 +948,7 @@ async fn handle_count_tokens(
     // 1. Parse as CountTokensRequest first
     use crate::models::CountTokensRequest;
     let count_request: CountTokensRequest = serde_json::from_value(request_json.clone())
-        .map_err(|e| AppError::ParseError(format!("Invalid count_tokens request format: {}", e)))?;
+        .map_err(|e| AppError::Parse(format!("Invalid count_tokens request format: {}", e)))?;
 
     // 2. Create a minimal AnthropicRequest for routing
     let mut routing_request = AnthropicRequest {
@@ -980,7 +968,7 @@ async fn handle_count_tokens(
     let decision = state
         .router
         .route(&mut routing_request)
-        .map_err(|e| AppError::RoutingError(e.to_string()))?;
+        .map_err(|e| AppError::Routing(e.to_string()))?;
 
     info!(
         "🧮 Routed count_tokens: {} → {} ({})",
@@ -1031,11 +1019,11 @@ async fn handle_count_tokens(
         }
 
         error!("❌ All provider mappings failed for token counting: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
+        Err(AppError::Provider(format!(
             "All {} provider mappings failed for token counting: {}",
             sorted_mappings.len(),
             decision.model_name
-        )));
+        )))
     } else {
         // No model mapping found, try direct provider registry lookup (backward compatibility)
         if let Ok(provider) = state.provider_registry.get_provider_for_model(&decision.model_name) {
@@ -1048,34 +1036,34 @@ async fn handle_count_tokens(
             // Call provider's count_tokens
             let response = provider.count_tokens(count_request_for_provider)
                 .await
-                .map_err(|e| AppError::ProviderError(e.to_string()))?;
+                .map_err(|e| AppError::Provider(e.to_string()))?;
 
             info!("✅ Token count completed via provider");
             return Ok(Json(response).into_response());
         }
 
         error!("❌ No model mapping or provider found for token counting: {}", decision.model_name);
-        return Err(AppError::ProviderError(format!(
+        Err(AppError::Provider(format!(
             "No model mapping or provider found for token counting: {}",
             decision.model_name
-        )));
+        )))
     }
 }
 
 /// Application error types
 #[derive(Debug)]
 pub enum AppError {
-    RoutingError(String),
-    ParseError(String),
-    ProviderError(String),
+    Routing(String),
+    Parse(String),
+    Provider(String),
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
-            AppError::RoutingError(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::ParseError(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
-            AppError::ProviderError(msg) => (StatusCode::BAD_GATEWAY, msg),
+            AppError::Routing(msg) => (StatusCode::BAD_REQUEST, msg),
+            AppError::Parse(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            AppError::Provider(msg) => (StatusCode::BAD_GATEWAY, msg),
         };
 
         let body = Json(serde_json::json!({
@@ -1092,9 +1080,9 @@ impl IntoResponse for AppError {
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AppError::RoutingError(msg) => write!(f, "Routing error: {}", msg),
-            AppError::ParseError(msg) => write!(f, "Parse error: {}", msg),
-            AppError::ProviderError(msg) => write!(f, "Provider error: {}", msg),
+            AppError::Routing(msg) => write!(f, "Routing error: {}", msg),
+            AppError::Parse(msg) => write!(f, "Parse error: {}", msg),
+            AppError::Provider(msg) => write!(f, "Provider error: {}", msg),
         }
     }
 }

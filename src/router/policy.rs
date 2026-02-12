@@ -1,4 +1,4 @@
-use super::context::{RequestContext, RiskLevel, TaskCapability, TaskComplexity};
+use super::context::{RequestContext, RiskLevel, TaskComplexity};
 use super::cost::{ProviderCostConfig, ProviderTrust, UsageTracker};
 use crate::logging::{MLEvent, MLLogger, RoutingDecisionEvent, InputFeatures, HeuristicResults, PolicyDecisionData, CandidateScore};
 use anyhow::Result;
@@ -10,14 +10,18 @@ use std::sync::{Arc, RwLock};
 pub struct RouteDecision {
     pub provider: String,
     pub model: String,
+    #[allow(dead_code)]
     pub max_tokens: Option<u32>,
+    #[allow(dead_code)]
     pub flags: RouteFlags,
     pub rationale: String,
     pub estimated_cost: f64,
+    #[allow(dead_code)]
     pub matched_capabilities: Vec<String>,
 }
 
 /// Flags controlling route behavior
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct RouteFlags {
     pub allow_untrusted_providers: bool,
@@ -29,6 +33,7 @@ pub struct RouteFlags {
 pub trait RoutingPolicy: Send + Sync {
     fn choose_route(&self, ctx: &RequestContext) -> Result<RouteDecision>;
     fn record_usage(&self, provider: &str, model: &str, tokens: u64);
+    #[allow(dead_code)]
     fn name(&self) -> &str;
 }
 
@@ -543,11 +548,13 @@ impl RoutingPolicy for ConfigDrivenPolicy {
                     },
                 });
 
-                // Log asynchronously to avoid blocking
-                let logger = self.ml_logger.clone();
-                tokio::spawn(async move {
-                    logger.log_event(ml_event).await;
-                });
+                // Log asynchronously to avoid blocking (only if enabled)
+                if self.ml_logger.is_enabled() {
+                    let logger = self.ml_logger.clone();
+                    tokio::spawn(async move {
+                        logger.log_event(ml_event).await;
+                    });
+                }
 
                 return Ok(RouteDecision {
                     provider: provider.clone(),
@@ -648,6 +655,7 @@ mod tests {
             },
             CapabilityPolicyConfig::default(),
             vec![make_test_config()],
+            MLLogger::new(std::env::temp_dir().join("ccm-ml-test"), false, 0.0),
         );
 
         let req = make_simple_request();
@@ -685,6 +693,7 @@ mod tests {
             },
             CapabilityPolicyConfig::default(),
             vec![config],
+            MLLogger::new(std::env::temp_dir().join("ccm-ml-test"), false, 0.0),
         );
 
         let mut req = make_simple_request();

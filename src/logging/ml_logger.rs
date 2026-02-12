@@ -27,6 +27,10 @@ impl MLLogger {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub async fn log_event(&self, event: MLEvent) {
         if !self.enabled {
             return;

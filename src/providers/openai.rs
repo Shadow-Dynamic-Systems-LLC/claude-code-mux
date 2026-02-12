@@ -52,6 +52,7 @@ struct OpenAIResponsesRequest {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum OpenAIResponsesInput {
+    #[allow(dead_code)]
     Text(String),
     Messages(Vec<OpenAIResponsesMessage>),
 }
@@ -155,10 +156,12 @@ struct OpenAIUsage {
     prompt_tokens: u32,
     completion_tokens: u32,
     #[serde(default)]
+    #[allow(dead_code)]
     total_tokens: u32,
 }
 
 /// OpenAI Responses API response format (for Codex models)
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct OpenAIResponsesResponse {
     id: String,
@@ -167,6 +170,7 @@ struct OpenAIResponsesResponse {
     usage: ResponsesUsage,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct ResponsesOutput {
     #[serde(rename = "type")]
@@ -175,6 +179,7 @@ struct ResponsesOutput {
     content: Option<Vec<ResponsesContentBlock>>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct ResponsesContentBlock {
     #[serde(rename = "type")]
@@ -183,6 +188,7 @@ struct ResponsesContentBlock {
     text: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct ResponsesUsage {
     input_tokens: u32,
@@ -799,6 +805,7 @@ impl OpenAIProvider {
     }
 
     /// Transform Responses API response to Anthropic format
+    #[allow(dead_code)]
     fn transform_responses_response(&self, response: OpenAIResponsesResponse) -> ProviderResponse {
         // Extract text from output messages
         let text = response.output.iter()
